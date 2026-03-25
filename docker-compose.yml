@@ -1,0 +1,119 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  ShadowNet — Integrated docker-compose
+#  Builds both the platform (Dev 2) and the agent image (Dev 1) together.
+#  The platform's sandbox manager pulls shadownet-agent:latest from the
+#  local Docker daemon, so both images must be built before scanning.
+# ─────────────────────────────────────────────────────────────────────────────
+
+x-platform-build: &platform-build
+  context: ./platform
+  dockerfile: docker/platform.Dockerfile
+
+x-worker-build: &worker-build
+  context: ./platform
+  dockerfile: docker/worker.Dockerfile
+
+services:
+
+  # ─── Infrastructure ────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: shadownet
+      POSTGRES_PASSWORD: shadownet
+      POSTGRES_DB: shadownet
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U shadownet"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ─── Platform API ──────────────────────────────────────────────────────────
+  api:
+    build: *platform-build
+    env_file: .env
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - reports_data:/tmp/shadownet/reports
+      - ./platform:/app          # live reload in dev
+    command: uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ─── Celery Worker (runs scan tasks) ──────────────────────────────────────
+  worker:
+    build: *worker-build
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock   # needed to spawn sandbox containers
+      - reports_data:/tmp/shadownet/reports
+      - ./platform:/app
+    command: celery -A worker.tasks worker --loglevel=info --concurrency=4
+    restart: unless-stopped
+    environment:
+      - AGENT_IMAGE=shadownet-agent:latest
+
+  # ─── Celery Beat (scheduler) ───────────────────────────────────────────────
+  beat:
+    build: *worker-build
+    env_file: .env
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./platform:/app
+    command: celery -A worker.tasks beat --loglevel=info
+    restart: unless-stopped
+
+  # ─── Target Mirror (sandbox receives a clone of the target app) ────────────
+  # In CI/CD the real app is cloned; in local dev this nginx stub stands in.
+  target-mirror-stub:
+    image: nginx:alpine
+    volumes:
+      - ./docker/nginx-stub/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./docker/nginx-stub/html:/usr/share/nginx/html:ro
+    ports:
+      - "8888:80"
+    profiles:
+      - dev       # only started in dev mode: docker compose --profile dev up
+
+volumes:
+  postgres_data:
+  reports_data:
+
+networks:
+  default:
+    name: shadownet-platform

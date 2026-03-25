@@ -1,0 +1,54 @@
+# Environment
+.env
+*.env.local
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Reports (generated at runtime)
+/tmp/shadownet/
+platform/reports/*.pdf
+platform/reports/*.md
+
+# Docker
+*.log
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Secrets (never commit these)
+*.pem
+*.key
+*.p12
+
+# Target ID (local dev only)
+.shadownet-target-id
+
+# Celery
+celerybeat-schedule
+celerybeat.pid

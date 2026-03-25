@@ -1,0 +1,188 @@
+name: ShadowNet Security Gate
+
+on:
+  push:
+    branches: [main, staging, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      fail_on:
+        description: "Minimum severity to fail the build"
+        required: false
+        default: "high"
+        type: choice
+        options: [critical, high, medium, low]
+      override:
+        description: "Override gate (emergency bypass)"
+        required: false
+        default: "false"
+        type: boolean
+
+jobs:
+  shadownet-scan:
+    name: Autonomous Security Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      pull-requests: write
+      security-events: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Trigger ShadowNet scan
+        id: trigger
+        run: |
+          RESPONSE=$(curl -s -X POST "${{ secrets.SHADOWNET_API_URL }}/api/v1/scans/" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer ${{ secrets.SHADOWNET_API_TOKEN }}" \
+            -d '{
+              "target_id": "${{ secrets.SHADOWNET_TARGET_ID }}",
+              "git_commit_sha": "${{ github.sha }}",
+              "git_branch": "${{ github.ref_name }}",
+              "ci_run_id": "${{ github.run_id }}"
+            }')
+          echo "response=$RESPONSE" >> $GITHUB_OUTPUT
+          SCAN_ID=$(echo "$RESPONSE" | jq -r '.id')
+          echo "scan_id=$SCAN_ID" >> $GITHUB_OUTPUT
+          echo "🔍 ShadowNet scan started: $SCAN_ID"
+
+      - name: Poll scan status
+        id: poll
+        run: |
+          SCAN_ID="${{ steps.trigger.outputs.scan_id }}"
+          API_URL="${{ secrets.SHADOWNET_API_URL }}"
+          TOKEN="${{ secrets.SHADOWNET_API_TOKEN }}"
+          MAX_WAIT=5400   # 90 minutes
+          INTERVAL=30
+          ELAPSED=0
+
+          echo "Polling scan $SCAN_ID every ${INTERVAL}s (max ${MAX_WAIT}s)..."
+
+          while [ $ELAPSED -lt $MAX_WAIT ]; do
+            STATUS=$(curl -s -H "Authorization: Bearer $TOKEN" \
+              "$API_URL/api/v1/scans/$SCAN_ID" | jq -r '.status')
+            echo "  [$ELAPSED s] Status: $STATUS"
+
+            if [ "$STATUS" = "completed" ] || [ "$STATUS" = "failed" ]; then
+              echo "final_status=$STATUS" >> $GITHUB_OUTPUT
+              break
+            fi
+            sleep $INTERVAL
+            ELAPSED=$((ELAPSED + INTERVAL))
+          done
+
+          if [ $ELAPSED -ge $MAX_WAIT ]; then
+            echo "❌ Scan timed out after ${MAX_WAIT}s"
+            exit 1
+          fi
+
+      - name: Evaluate deployment gate
+        id: gate
+        run: |
+          SCAN_ID="${{ steps.trigger.outputs.scan_id }}"
+          FAIL_ON="${{ inputs.fail_on || 'high' }}"
+          OVERRIDE="${{ inputs.override || 'false' }}"
+          API_URL="${{ secrets.SHADOWNET_API_URL }}"
+          TOKEN="${{ secrets.SHADOWNET_API_TOKEN }}"
+
+          GATE=$(curl -s -H "Authorization: Bearer $TOKEN" \
+            "$API_URL/api/v1/gate/$SCAN_ID?fail_on=$FAIL_ON&override=$OVERRIDE")
+
+          echo "gate_result<<EOF" >> $GITHUB_OUTPUT
+          echo "$GATE" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+          PASSED=$(echo "$GATE" | jq -r '.passed')
+          REASON=$(echo "$GATE" | jq -r '.reason')
+          REPORT_URL=$(echo "$GATE" | jq -r '.report_url // empty')
+          DURATION=$(echo "$GATE" | jq -r '.duration_seconds // "N/A"')
+          SUMMARY=$(echo "$GATE" | jq -r '.findings_summary | to_entries | map("\(.key): \(.value)") | join(", ")')
+
+          echo "passed=$PASSED" >> $GITHUB_OUTPUT
+          echo "reason=$REASON" >> $GITHUB_OUTPUT
+          echo "report_url=$REPORT_URL" >> $GITHUB_OUTPUT
+          echo "duration=$DURATION" >> $GITHUB_OUTPUT
+          echo "summary=$SUMMARY" >> $GITHUB_OUTPUT
+
+          echo ""
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "  ShadowNet Security Gate Result"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+          echo "  Passed:   $PASSED"
+          echo "  Reason:   $REASON"
+          echo "  Findings: $SUMMARY"
+          echo "  Duration: ${DURATION}s"
+          echo "  Report:   $API_URL$REPORT_URL"
+          echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+      - name: Download report
+        if: always()
+        run: |
+          SCAN_ID="${{ steps.trigger.outputs.scan_id }}"
+          API_URL="${{ secrets.SHADOWNET_API_URL }}"
+          TOKEN="${{ secrets.SHADOWNET_API_TOKEN }}"
+
+          curl -s -H "Authorization: Bearer $TOKEN" \
+            "$API_URL/api/v1/reports/$SCAN_ID/download" \
+            -o shadownet-report.pdf || echo "PDF not available"
+
+          curl -s -H "Authorization: Bearer $TOKEN" \
+            "$API_URL/api/v1/reports/$SCAN_ID/markdown" \
+            -o shadownet-report.md || echo "Markdown not available"
+
+      - name: Upload report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadownet-security-report-${{ github.sha }}
+          path: |
+            shadownet-report.pdf
+            shadownet-report.md
+          retention-days: 90
+
+      - name: Comment on PR
+        if: github.event_name == 'pull_request' && always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const passed = '${{ steps.gate.outputs.passed }}' === 'true';
+            const reason = '${{ steps.gate.outputs.reason }}';
+            const summary = '${{ steps.gate.outputs.summary }}';
+            const duration = '${{ steps.gate.outputs.duration }}';
+            const scanId = '${{ steps.trigger.outputs.scan_id }}';
+            const apiUrl = '${{ secrets.SHADOWNET_API_URL }}';
+
+            const icon = passed ? '✅' : '🚨';
+            const status = passed ? 'PASSED' : 'BLOCKED';
+
+            const body = `## ${icon} ShadowNet Security Gate — ${status}
+
+            **${reason}**
+
+            | Metric | Value |
+            |--------|-------|
+            | Scan ID | \`${scanId}\` |
+            | Duration | ${duration}s |
+            | Findings | ${summary || 'None'} |
+            | Threshold | ${{ inputs.fail_on || 'high' }} |
+
+            📄 [Download Full Report](${apiUrl}/api/v1/reports/${scanId}/download)
+
+            *Powered by ShadowNet — Autonomous Red Team Agent*`;
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body
+            });
+
+      - name: Fail build if gate blocked
+        if: steps.gate.outputs.passed == 'false'
+        run: |
+          echo "❌ Deployment blocked by ShadowNet: ${{ steps.gate.outputs.reason }}"
+          exit 1
